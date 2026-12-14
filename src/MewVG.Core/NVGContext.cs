@@ -4242,7 +4242,8 @@ internal sealed class NVGContext
                 }
             }
 
-            path.Convex = nleft == path.Count;
+            // A single open segment cannot overlap itself, so its stroke needs no coverage pass either.
+            path.Convex = nleft == path.Count || (!path.Closed && path.Count == 2);
         }
     }
 
