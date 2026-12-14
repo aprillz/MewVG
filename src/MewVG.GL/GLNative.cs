@@ -211,6 +211,9 @@ internal enum All : int
 
 internal static unsafe class GL
 {
+    private const uint GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+    private const uint GL_SYNC_STATUS = 0x9114;
+    private const int GL_SIGNALED = 0x9119;
     private static bool _initialized;
     private static MewVGGLProfile _profile;
     private static Func<string, nint>? _getProcAddress;
@@ -235,6 +238,10 @@ internal static unsafe class GL
     private static delegate* unmanaged<uint, uint, void> _glBindBuffer;
     private static delegate* unmanaged<uint, nint, void*, uint, void> _glBufferData;
     private static delegate* unmanaged<uint, nint, nint, void*, void> _glBufferSubData;
+    // Optional: GL 3.2, GLES3 and WebGL2 have sync objects; null on a context without them.
+    private static delegate* unmanaged<uint, uint, void*> _glFenceSync;
+    private static delegate* unmanaged<void*, void> _glDeleteSync;
+    private static delegate* unmanaged<void*, uint, int, int*, int*, void> _glGetSynciv;
     private static delegate* unmanaged<uint, void> _glEnableVertexAttribArray;
     private static delegate* unmanaged<uint, void> _glDisableVertexAttribArray;
     private static delegate* unmanaged<uint, int, uint, byte, int, void*, void> _glVertexAttribPointer;
@@ -341,6 +348,9 @@ internal static unsafe class GL
         _glBindBuffer = (delegate* unmanaged<uint, uint, void>)LoadProc("glBindBuffer");
         _glBufferData = (delegate* unmanaged<uint, nint, void*, uint, void>)LoadProc("glBufferData");
         _glBufferSubData = (delegate* unmanaged<uint, nint, nint, void*, void>)LoadProc("glBufferSubData");
+        _glFenceSync = (delegate* unmanaged<uint, uint, void*>)_getProcAddress!("glFenceSync");
+        _glDeleteSync = (delegate* unmanaged<void*, void>)_getProcAddress!("glDeleteSync");
+        _glGetSynciv = (delegate* unmanaged<void*, uint, int, int*, int*, void>)_getProcAddress!("glGetSynciv");
         _glEnableVertexAttribArray = (delegate* unmanaged<uint, void>)LoadProc("glEnableVertexAttribArray");
         _glDisableVertexAttribArray = (delegate* unmanaged<uint, void>)LoadProc("glDisableVertexAttribArray");
         _glVertexAttribPointer = (delegate* unmanaged<uint, int, uint, byte, int, void*, void>)LoadProc("glVertexAttribPointer");
@@ -424,6 +434,23 @@ internal static unsafe class GL
 
     public static void BufferDataOrphan(BufferTarget target, int size, BufferUsageHint usage)
         => _glBufferData((uint)target, size, null, (uint)usage);
+
+    /// <summary>Whether the context has sync objects, which <see cref="FenceSync"/> and the calls after it need.</summary>
+    public static bool HasFenceSync => _glFenceSync != null && _glDeleteSync != null && _glGetSynciv != null;
+
+    /// <summary>Inserts a fence that signals once the GPU has finished every command issued before it.</summary>
+    public static nint FenceSync() => (nint)_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+
+    /// <summary>Reports, without waiting, whether the GPU has passed the fence.</summary>
+    public static bool IsSyncSignaled(nint sync)
+    {
+        int status = 0;
+        int length = 0;
+        _glGetSynciv((void*)sync, GL_SYNC_STATUS, 1, &length, &status);
+        return status == GL_SIGNALED;
+    }
+
+    public static void DeleteSync(nint sync) => _glDeleteSync((void*)sync);
 
     public static void BufferSubData(BufferTarget target, int offset, int size, ReadOnlySpan<NVGvertex> data)
     {

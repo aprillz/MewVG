@@ -107,6 +107,16 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
     }
 
     // One more draw of a fill's geometry: moved by Offset, its colour times Tint.
+    private struct GLNVGVertexBuffer
+    {
+        public int Buffer;
+        public int Capacity;
+        // Flushes in a row that used under a quarter of the capacity.
+        public int SmallFlushes;
+        // Signals once the GPU has finished the draws of the flush that last filled the buffer; 0 when none is pending.
+        public nint Fence;
+    }
+
     private struct GLNVGInstance
     {
         public Vector2 Offset;
@@ -185,6 +195,13 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
     private const int ROUNDED_RECT_QUARTER_INDICES = 4 * 6;
     // Flushes in a row under a quarter of the vertex buffer capacity before it shrinks.
     private const int VBO_SHRINK_FLUSHES = 120;
+    // Vertex buffers are taken in turn, one per flush, and a fence after each flush's draws tells when the GPU is done
+    // with one, so it is refilled in place. A frame that flushes many times (each backdrop reads the target midway)
+    // would otherwise orphan one buffer while the GPU still reads its earlier storage, which stalls some drivers.
+    // While every buffer is still being read a new one joins the turn, up to this many.
+    private const int MAX_VBO_COUNT = 32;
+    // Without sync objects the GPU's progress is unknown: this many buffers are taken in turn and each is orphaned.
+    private const int UNFENCED_VBO_COUNT = 8;
     // MEWVG_GL_BATCH=0 draws every call on its own (A/B comparison).
     private static readonly bool _batchingOff = Environment.GetEnvironmentVariable("MEWVG_GL_BATCH") == "0";
     // How many batches back a call looks for one to join; each step is one bounds test.
@@ -254,7 +271,11 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
     private bool _clipUnitBound;
 
     private int _vao;
+    // The vertex buffer of the current flush, one of _vertexBuffers.
     private int _vbo;
+    private readonly GLNVGVertexBuffer[] _vertexBuffers = new GLNVGVertexBuffer[MAX_VBO_COUNT];
+    private int _vertexBufferCount;
+    private int _vertexBufferIndex;
 
     private GLNVGTexture[] _textures = Array.Empty<GLNVGTexture>();
     private int _textureCount;
@@ -289,9 +310,6 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
     // coverage buffer for transparent fills
     private int _coverageFbo;
     private int _coverageTex;
-    private int _vboCapacity;
-    // Flushes in a row that used under a quarter of the capacity.
-    private int _vboSmallFlushes;
     // Device copies of coverage masks; see MaskImageCache for the reuse and eviction policy.
     private readonly MaskImageCache _maskImages;
     private int _coverageTexWidth;
@@ -447,23 +465,34 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
         _roundedRectBase = _instanceBase + _instanceCount * Unsafe.SizeOf<GLNVGInstance>();
         int uploadBytes = _roundedRectBase + _roundedRectCount * Unsafe.SizeOf<GLNVGRoundedRect>();
         GL.BindVertexArray(_vao);
+        ref var vertexBuffer = ref TakeVertexBuffer(out bool inFlight);
+        _vbo = vertexBuffer.Buffer;
         GL.BindBuffer(BufferTarget.ArrayBuffer, _vbo);
-        if (uploadBytes > _vboCapacity)
+        int capacity = vertexBuffer.Capacity;
+        if (uploadBytes > capacity)
         {
-            _vboCapacity = Math.Max(256 * 1024, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)uploadBytes));
-            _vboSmallFlushes = 0;
+            capacity = Math.Max(256 * 1024, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)uploadBytes));
+            vertexBuffer.SmallFlushes = 0;
         }
-        else if (uploadBytes < _vboCapacity / 4 && ++_vboSmallFlushes >= VBO_SHRINK_FLUSHES)
+        else if (uploadBytes < capacity / 4 && ++vertexBuffer.SmallFlushes >= VBO_SHRINK_FLUSHES)
         {
-            // Every flush orphans the whole capacity, so one large frame would otherwise cost every small one after it.
-            _vboCapacity = Math.Max(256 * 1024, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)uploadBytes * 2));
-            _vboSmallFlushes = 0;
+            // A buffer keeps the storage its largest flush needed, so one large frame would otherwise hold it for good.
+            capacity = Math.Max(256 * 1024, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)uploadBytes * 2));
+            vertexBuffer.SmallFlushes = 0;
         }
-        else if (uploadBytes >= _vboCapacity / 4)
+        else if (uploadBytes >= capacity / 4)
         {
-            _vboSmallFlushes = 0;
+            vertexBuffer.SmallFlushes = 0;
         }
-        GL.BufferDataOrphan(BufferTarget.ArrayBuffer, _vboCapacity, BufferUsageHint.StreamDraw);
+
+        // A buffer the GPU is done with is refilled in place. Orphaning keeps a fixed, power-of-two size: orphaning
+        // with a different size every flush defeats the driver's storage reuse pool.
+        if (inFlight || capacity != vertexBuffer.Capacity)
+        {
+            GL.BufferDataOrphan(BufferTarget.ArrayBuffer, capacity, BufferUsageHint.StreamDraw);
+            vertexBuffer.Capacity = capacity;
+        }
+
         GL.BufferSubData(BufferTarget.ArrayBuffer, 0, vertexBytes, _verts);
 
         GL.EnableVertexAttribArray(0);
@@ -523,6 +552,11 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
             }
         }
 
+        if (GL.HasFenceSync)
+        {
+            _vertexBuffers[_vertexBufferIndex].Fence = GL.FenceSync();
+        }
+
         GL.DisableVertexAttribArray(0);
         GL.DisableVertexAttribArray(1);
         SetTintArray(false);
@@ -551,6 +585,41 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
 
         CheckError("flush");
     }
+
+    /// <summary>
+    /// Takes the vertex buffer for this flush: the next one in turn when the GPU is done with it, otherwise a new one
+    /// put in its place while the turn has room. <paramref name="inFlight"/> is true when the buffer taken may still be
+    /// read by the GPU, so its storage must be orphaned rather than overwritten.
+    /// </summary>
+    private ref GLNVGVertexBuffer TakeVertexBuffer(out bool inFlight)
+    {
+        bool fenced = GL.HasFenceSync;
+        int limit = fenced ? MAX_VBO_COUNT : UNFENCED_VBO_COUNT;
+        int next = _vertexBufferCount == 0 ? 0 : (_vertexBufferIndex + 1) % _vertexBufferCount;
+        bool nextInFlight = _vertexBufferCount == 0 || !fenced || IsVertexBufferInFlight(in _vertexBuffers[next]);
+        if (nextInFlight && _vertexBufferCount < limit)
+        {
+            // The new buffer goes before the busy one, which stays the next to be tried.
+            Array.Copy(_vertexBuffers, next, _vertexBuffers, next + 1, _vertexBufferCount - next);
+            _vertexBuffers[next] = new GLNVGVertexBuffer { Buffer = GL.GenBuffer() };
+            _vertexBufferCount++;
+            nextInFlight = false;
+        }
+
+        _vertexBufferIndex = next;
+        ref var vertexBuffer = ref _vertexBuffers[next];
+        if (vertexBuffer.Fence != 0)
+        {
+            GL.DeleteSync(vertexBuffer.Fence);
+            vertexBuffer.Fence = 0;
+        }
+
+        inFlight = nextInFlight;
+        return ref vertexBuffer;
+    }
+
+    private static bool IsVertexBufferInFlight(in GLNVGVertexBuffer vertexBuffer)
+        => vertexBuffer.Fence != 0 && !GL.IsSyncSignaled(vertexBuffer.Fence);
 
     /// <summary>
     /// Groups the calls into batches, in draw order. A call joins an earlier batch drawn with the same state when
@@ -3167,7 +3236,7 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
         GetUniforms(ref _programs[UBER_SHADER]);
 
         _vao = GL.GenVertexArray();
-        _vbo = GL.GenBuffer();
+        _vbo = TakeVertexBuffer(out _).Buffer;
 
         var mesh = CreateRoundedRectMesh(out var indices);
         _roundedRectMesh = GL.GenBuffer();
@@ -3444,10 +3513,24 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
             GL.DeleteVertexArray(_vao);
         }
 
-        if (_vbo != 0)
+        for (var index = 0; index < _vertexBufferCount; index++)
         {
-            GL.DeleteBuffer(_vbo);
+            ref var vertexBuffer = ref _vertexBuffers[index];
+            if (vertexBuffer.Fence != 0)
+            {
+                GL.DeleteSync(vertexBuffer.Fence);
+            }
+
+            if (vertexBuffer.Buffer != 0)
+            {
+                GL.DeleteBuffer(vertexBuffer.Buffer);
+            }
+
+            vertexBuffer = default;
         }
+
+        _vertexBufferCount = 0;
+        _vbo = 0;
 
         if (_roundedRectMesh != 0)
         {
