@@ -1,4 +1,5 @@
 using System.Text;
+using System.Runtime.InteropServices;
 
 namespace Aprillz.MewVG;
 
@@ -211,6 +212,7 @@ internal enum All : int
 
 internal static unsafe class GL
 {
+    private const uint GL_RENDERER = 0x1F01;
     private const uint GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
     private const uint GL_SYNC_STATUS = 0x9114;
     private const int GL_SIGNALED = 0x9119;
@@ -281,6 +283,7 @@ internal static unsafe class GL
     private static delegate* unmanaged<int, uint*, void> _glDeleteBuffers;
     private static delegate* unmanaged<int, uint*, void> _glDeleteVertexArrays;
     private static delegate* unmanaged<uint, int*, void> _glGetIntegerv;
+    private static delegate* unmanaged<uint, byte*> _glGetString;
     private static delegate* unmanaged<uint> _glGetError;
     private static delegate* unmanaged<int, uint*, void> _glGenFramebuffers;
     private static delegate* unmanaged<uint, uint, void> _glBindFramebuffer;
@@ -391,6 +394,7 @@ internal static unsafe class GL
         _glDeleteBuffers = (delegate* unmanaged<int, uint*, void>)LoadProc("glDeleteBuffers");
         _glDeleteVertexArrays = (delegate* unmanaged<int, uint*, void>)LoadProc("glDeleteVertexArrays");
         _glGetIntegerv = (delegate* unmanaged<uint, int*, void>)LoadProc("glGetIntegerv");
+        _glGetString = (delegate* unmanaged<uint, byte*>)LoadProc("glGetString");
         _glGetError = (delegate* unmanaged<uint>)LoadProc("glGetError");
         _glGenFramebuffers = (delegate* unmanaged<int, uint*, void>)LoadProc("glGenFramebuffers");
         _glBindFramebuffer = (delegate* unmanaged<uint, uint, void>)LoadProc("glBindFramebuffer");
@@ -684,6 +688,13 @@ internal static unsafe class GL
     {
         var v = (uint)vao;
         _glDeleteVertexArrays(1, &v);
+    }
+
+    /// <summary>The renderer name the current context reports, or an empty string when it reports none.</summary>
+    public static string GetRenderer()
+    {
+        var name = _glGetString(GL_RENDERER);
+        return name == null ? string.Empty : Marshal.PtrToStringUTF8((nint)name) ?? string.Empty;
     }
 
     public static int GetInteger(GetPName pname)

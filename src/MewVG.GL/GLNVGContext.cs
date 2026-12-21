@@ -242,7 +242,9 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
     private const int VARIANT_PAINT_COUNT = 17;
     private const int UBER_SHADER = VARIANT_PAINT_COUNT * VARIANT_FLAG_COUNT;
     // MEWVG_GL_UBERSHADER=1 draws everything with the uber shader (A/B comparison, driver workaround).
-    private static readonly bool _uberShaderOnly = Environment.GetEnvironmentVariable("MEWVG_GL_UBERSHADER") == "1";
+    private static readonly bool _uberShaderRequested = Environment.GetEnvironmentVariable("MEWVG_GL_UBERSHADER") == "1";
+    // True when every draw takes the uber shader: on request, or where a driver draws the variants wrong.
+    private readonly bool _uberShaderOnly;
     private readonly GLNVGShader[] _programs = new GLNVGShader[UBER_SHADER + 1];
     // Flush in which each program last had its per-flush uniforms set.
     private readonly int[] _programFlush = new int[UBER_SHADER + 1];
@@ -360,7 +362,15 @@ internal sealed class GLNVGContext : IDisposable, INVGRenderer
             DeleteTexture,
             framesInFlight: 1);
         GL.EnsureLoaded();
+        _uberShaderOnly = _uberShaderRequested || DrawsVariantsWrong(GL.GetRenderer());
         CreateResources();
+    }
+
+    /// <summary>Whether the named renderer draws the shader variants wrong, so that only the uber shader may be used.</summary>
+    internal static bool DrawsVariantsWrong(string renderer)
+    {
+        // Mesa llvmpipe's linear rasterizer reads every uniform of a variant from frag[0]; the uber shader never takes that path.
+        return renderer.StartsWith("llvmpipe", StringComparison.Ordinal);
     }
 
     public int CreateImageFromHandle(int textureId, int width, int height, MewVGImageFlags flags)
